@@ -103,10 +103,16 @@ class MockLlmHandler(http.server.BaseHTTPRequestHandler):
             last_user = content if isinstance(content, str) else json.dumps(content)
 
         tool_names = [t.get("function", {}).get("name") for t in tools]
-        if set(tool_names) < {"read", "write", "edit", "glob", "grep"}:
+        expected_tools = {"write"} if "Workspace files:\n(empty)" in sys_text else {"read", "write", "edit", "glob", "grep"}
+        if set(tool_names) < expected_tools:
             self.send_response(400)
             self.end_headers()
             self.wfile.write(f"missing expected tools: {tool_names}".encode("utf-8"))
+            return
+        if "Workspace files:\n(empty)" in sys_text and set(tool_names) != {"write"}:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(f"unexpected tools on empty VFS: {tool_names}".encode("utf-8"))
             return
 
         if "RETRY_TEST" in last_user and session_hdr not in RETRY_SEEN:

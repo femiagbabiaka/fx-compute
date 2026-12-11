@@ -251,7 +251,7 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         }
     }
 
-    var max_tokens: u32 = 4096;
+    var max_tokens: u32 = 2560;
     if (parsed.object.get("max_tokens")) |mt_val| {
         if (mt_val == .integer and mt_val.integer > 0 and mt_val.integer <= 65536) {
             max_tokens = @intCast(mt_val.integer);
@@ -265,7 +265,7 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         }
     }
 
-    var max_duration_ms: u64 = 85_000;
+    var max_duration_ms: u64 = 60_000;
     if (parsed.object.get("max_duration_ms")) |md_val| {
         if (md_val == .integer and md_val.integer > 0 and md_val.integer <= 115_000) {
             max_duration_ms = @intCast(md_val.integer);

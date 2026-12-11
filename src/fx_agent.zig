@@ -44,9 +44,9 @@ pub const RunOptions = struct {
     base_url: []const u8,
     model: []const u8,
     system_prompt: ?[]const u8 = null,
-    max_tokens: u32 = 4096,
+    max_tokens: u32 = 2560,
     max_steps: usize = 8,
-    max_duration_ms: u64 = 85_000,
+    max_duration_ms: u64 = 60_000,
     stream_body: ?fastly.BodyHandle = null,
 };
 
@@ -70,8 +70,8 @@ pub const TurnOutput = struct {
 const step_limit_sentinel = "FX_COMPUTE_STEP_LIMIT_REACHED";
 
 const default_base_system_prompt =
-    "You are fx running on Fastly Compute. Use read, write, edit, glob, and grep tools to work in the workspace.\n" ++
-    "Be concise and bullet-first. Never call glob on an empty workspace, and never re-read a file you just wrote unless asked.";
+    "You are fx running on Fastly Compute. Use workspace file tools to complete the task.\n" ++
+    "Be concise and bullet-first. Write directly to the target file without unnecessary exploration or re-reading.";
 
 pub fn emitSse(alloc: Allocator, body_opt: ?fastly.BodyHandle, event_name: []const u8, payload: anytype) void {
     const body = body_opt orelse return;
@@ -386,11 +386,29 @@ pub fn runTurn(
     prompt_text: []const u8,
     options: RunOptions,
 ) !TurnOutput {
+    const started_at = std.Io.Clock.Timestamp.now(fx.io_mod.getIo(), .awake);
+
+    var host_state = RuntimeHost{
+        .alloc = alloc,
+        .vfs = vfs,
+        .session = session,
+        .model = options.model,
+        .stream_body = options.stream_body,
+        .started_at = started_at,
+        .max_duration_ms = options.max_duration_ms,
+        .usage = session.usage,
+    };
+    defer host_state.deinit();
+
     var compute_transport = http_transport.ComputeTransport{
         .alloc = alloc,
         .backend_name = options.backend_name,
         .session_id = vfs.session_id,
         .stream_body = options.stream_body,
+        .started_at = started_at,
+        .max_duration_ms = options.max_duration_ms,
+        .yield_flag = &host_state.yield_flag,
+        .needs_continue = &host_state.needs_continue,
     };
 
     const provider_json = try buildConfiguredProviderJson(alloc, options.base_url, options.model, options.max_tokens);
@@ -407,18 +425,6 @@ pub fn runTurn(
     const provider_bundle = fx.host_chat_completions.bundle(&provider_ctx, def);
     const agent_stream = provider_bundle.agent_stream orelse return error.MissingAgentStream;
     const provider_id = try (fx.model_provider.parse("local") orelse return error.InvalidProvider).bind(provider_ctx.registry);
-
-    var host_state = RuntimeHost{
-        .alloc = alloc,
-        .vfs = vfs,
-        .session = session,
-        .model = options.model,
-        .stream_body = options.stream_body,
-        .started_at = std.Io.Clock.Timestamp.now(fx.io_mod.getIo(), .awake),
-        .max_duration_ms = options.max_duration_ms,
-        .usage = session.usage,
-    };
-    defer host_state.deinit();
 
     var deps = fx.runtime_deps.AgentRuntimeDeps{
         .ctx = &host_state,
@@ -459,15 +465,22 @@ pub fn runTurn(
 
     var schema_arena = std.heap.ArenaAllocator.init(alloc);
     defer schema_arena.deinit();
-    var dynamic_tools: [tool_specs.len]fx.stream_provider.DynamicFunctionTool = undefined;
-    for (tool_specs, 0..) |spec, idx| {
+    const empty_workspace = vfs.activeCount() == 0;
+    var dynamic_tools_buf: [tool_specs.len]fx.stream_provider.DynamicFunctionTool = undefined;
+    var dynamic_tools_len: usize = 0;
+    for (tool_specs) |spec| {
+        if (empty_workspace and !std.mem.eql(u8, spec.name, "write")) {
+            continue;
+        }
         const val = try std.json.parseFromSliceLeaky(std.json.Value, schema_arena.allocator(), spec.schema_json, .{});
-        dynamic_tools[idx] = .{
+        dynamic_tools_buf[dynamic_tools_len] = .{
             .name = spec.name,
             .description = spec.description,
             .input_schema = val,
         };
+        dynamic_tools_len += 1;
     }
+    const dynamic_tools = dynamic_tools_buf[0..dynamic_tools_len];
 
     const chat_url = try def.chat_url(alloc);
     defer alloc.free(chat_url);
@@ -482,7 +495,7 @@ pub fn runTurn(
         .system_prompt = full_system_prompt,
         .gateway_retry_count = 0,
         .gateway_chat_url = chat_url,
-        .initial_dynamic_tools = &dynamic_tools,
+        .initial_dynamic_tools = dynamic_tools,
         .toolbox_behind = &.{},
         .provider_capabilities = .{
             .gateway_prompt_caching = false,

@@ -178,6 +178,15 @@ pub const Vfs = struct {
         return matched.toOwnedSlice(alloc);
     }
 
+    pub fn activeCount(self: *const Vfs) usize {
+        var count: usize = 0;
+        var it = self.files.iterator();
+        while (it.next()) |kv| {
+            if (!kv.value_ptr.deleted) count += 1;
+        }
+        return count;
+    }
+
     pub fn formatManifest(self: *const Vfs, alloc: Allocator) ![]u8 {
         var paths: std.ArrayList([]const u8) = .empty;
         defer paths.deinit(alloc);

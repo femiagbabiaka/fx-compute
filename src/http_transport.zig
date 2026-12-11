@@ -17,10 +17,24 @@ pub const ComputeTransport = struct {
     backend_name: []const u8 = "llm",
     session_id: ?[]const u8 = null,
     stream_body: ?fastly.BodyHandle = null,
+    started_at: ?std.Io.Clock.Timestamp = null,
+    max_duration_ms: u64 = 60_000,
+    yield_flag: ?*std.atomic.Value(bool) = null,
+    needs_continue: ?*bool = null,
+    requests_sent: usize = 0,
     max_retries: u8 = 3,
     secret_store_name: ?[]const u8 = "llm_secrets",
     secret_key_name: []const u8 = "api_key",
     slots: [8]Slot = @splat(.{}),
+
+    fn budgetExceeded(self: *const ComputeTransport) bool {
+        const started = self.started_at orelse return false;
+        const now = std.Io.Clock.Timestamp.now(fx.io_mod.getIo(), .awake);
+        const elapsed_ns = started.durationTo(now).raw.nanoseconds;
+        if (elapsed_ns < 0) return false;
+        const elapsed_ms: u64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
+        return elapsed_ms >= self.max_duration_ms;
+    }
 
     pub fn transport(self: *ComputeTransport) fx.host_stream_provider.Transport {
         return .{
@@ -143,12 +157,24 @@ pub const ComputeTransport = struct {
         const slot_idx = self.allocSlot() orelse return error.TooManyOpenStreams;
         errdefer self.slots[slot_idx].in_use = false;
 
+        if (self.requests_sent > 0 and self.budgetExceeded()) {
+            if (self.yield_flag) |yf| yf.store(true, .seq_cst);
+            if (self.needs_continue) |nc| nc.* = true;
+            return error.TurnYielded;
+        }
+        self.requests_sent += 1;
+
         var attempt: u8 = 0;
         while (true) {
             const res = try self.sendOnce(method, url, headers_json, body);
             if (isRetryableStatus(res.status) and attempt < self.max_retries) {
                 attempt += 1;
                 fastly.http_body.closeHandle(res.body);
+                if (self.budgetExceeded()) {
+                    if (self.yield_flag) |yf| yf.store(true, .seq_cst);
+                    if (self.needs_continue) |nc| nc.* = true;
+                    return error.TurnYielded;
+                }
                 const delay_ms: u64 = if (res.retry_after >= 0)
                     @min(@as(u64, @intCast(res.retry_after)) * 1000, 10_000)
                 else

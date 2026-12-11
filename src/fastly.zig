@@ -313,32 +313,59 @@ pub const kv_store = struct {
         return handle;
     }
 
+    fn isTransientKvFailure(st: FastlyStatus, kv_err: KvError) bool {
+        return st == .error_generic or kv_err == .internal_error or kv_err == .too_many_requests;
+    }
+
+    fn kvBackoff(attempt: u8) void {
+        const ms: i64 = @as(i64, 150) << @intCast(attempt);
+        std.Io.sleep(@import("fx").io_mod.getIo(), .fromMilliseconds(ms), .awake) catch {};
+    }
+
     pub fn getWithGeneration(alloc: Allocator, store: KvStoreHandle, key: []const u8) (Allocator.Error || Error)!?LookupResult {
         const cfg = KvLookupConfig{};
-        var lookup_handle: KvLookupHandle = 0;
-        const st1 = raw.lookup(store, key.ptr, key.len, 0, &cfg, &lookup_handle);
-        if (st1 != .ok) {
-            recordError("lookup", st1, .uninitialized);
-            return error.FastlyKvLookupError;
+        var attempt: u8 = 0;
+        while (true) {
+            var lookup_handle: KvLookupHandle = 0;
+            const st1 = raw.lookup(store, key.ptr, key.len, 0, &cfg, &lookup_handle);
+            if (st1 != .ok) {
+                if (isTransientKvFailure(st1, .uninitialized) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("lookup", st1, .uninitialized);
+                return error.FastlyKvLookupError;
+            }
+            var body_handle: BodyHandle = 0;
+            var meta_buf: [2048]u8 = undefined;
+            var meta_written: usize = 0;
+            var generation: u64 = 0;
+            var kv_err: KvError = .uninitialized;
+            const st2 = raw.lookup_wait_v2(lookup_handle, &body_handle, &meta_buf, meta_buf.len, &meta_written, &generation, &kv_err);
+            if (st2 != .ok) {
+                if (isTransientKvFailure(st2, kv_err) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("lookup_wait_v2", st2, kv_err);
+                return error.FastlyKvLookupError;
+            }
+            if (kv_err == .not_found) return null;
+            if (kv_err != .ok) {
+                if (isTransientKvFailure(st2, kv_err) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("lookup_wait_v2", st2, kv_err);
+                return error.FastlyKvLookupError;
+            }
+            defer http_body.closeHandle(body_handle);
+            const value = try http_body.readAll(alloc, body_handle);
+            return .{ .value = value, .generation = generation };
         }
-        var body_handle: BodyHandle = 0;
-        var meta_buf: [2048]u8 = undefined;
-        var meta_written: usize = 0;
-        var generation: u64 = 0;
-        var kv_err: KvError = .uninitialized;
-        const st2 = raw.lookup_wait_v2(lookup_handle, &body_handle, &meta_buf, meta_buf.len, &meta_written, &generation, &kv_err);
-        if (st2 != .ok) {
-            recordError("lookup_wait_v2", st2, kv_err);
-            return error.FastlyKvLookupError;
-        }
-        if (kv_err == .not_found) return null;
-        if (kv_err != .ok) {
-            recordError("lookup_wait_v2", st2, kv_err);
-            return error.FastlyKvLookupError;
-        }
-        defer http_body.closeHandle(body_handle);
-        const value = try http_body.readAll(alloc, body_handle);
-        return .{ .value = value, .generation = generation };
     }
 
     pub fn get(alloc: Allocator, store: KvStoreHandle, key: []const u8) (Allocator.Error || Error)!?[]u8 {
@@ -347,55 +374,87 @@ pub const kv_store = struct {
     }
 
     pub fn put(store: KvStoreHandle, key: []const u8, value: []const u8) Error!void {
-        const body = try http_body.create();
-        errdefer http_body.closeHandle(body);
-        try http_body.writeAll(body, value);
-        const cfg = KvInsertConfig{};
-        var insert_handle: KvInsertHandle = 0;
-        const st1 = raw.insert(store, key.ptr, key.len, body, 0, &cfg, &insert_handle);
-        if (st1 != .ok) {
-            recordError("insert", st1, .uninitialized);
-            return error.FastlyKvInsertError;
-        }
-        var kv_err: KvError = .uninitialized;
-        const st2 = raw.insert_wait(insert_handle, &kv_err);
-        if (st2 != .ok or kv_err != .ok) {
-            recordError("insert_wait", st2, kv_err);
-            return error.FastlyKvInsertError;
+        var attempt: u8 = 0;
+        while (true) {
+            const body = try http_body.create();
+            errdefer http_body.closeHandle(body);
+            try http_body.writeAll(body, value);
+            const cfg = KvInsertConfig{};
+            var insert_handle: KvInsertHandle = 0;
+            const st1 = raw.insert(store, key.ptr, key.len, body, 0, &cfg, &insert_handle);
+            if (st1 != .ok) {
+                if (isTransientKvFailure(st1, .uninitialized) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("insert", st1, .uninitialized);
+                return error.FastlyKvInsertError;
+            }
+            var kv_err: KvError = .uninitialized;
+            const st2 = raw.insert_wait(insert_handle, &kv_err);
+            if (st2 != .ok or kv_err != .ok) {
+                if (isTransientKvFailure(st2, kv_err) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("insert_wait", st2, kv_err);
+                return error.FastlyKvInsertError;
+            }
+            return;
         }
     }
 
     pub fn putIfGenerationMatch(store: KvStoreHandle, key: []const u8, value: []const u8, expected_generation: ?u64) Error!bool {
-        const body = try http_body.create();
-        errdefer http_body.closeHandle(body);
-        try http_body.writeAll(body, value);
-        var mask: u32 = 0;
-        var cfg = KvInsertConfig{};
-        if (expected_generation) |gen| {
-            cfg.mode = .overwrite;
-            cfg.if_generation_match = gen;
-            mask = kv_insert_opt_if_generation_match;
-        } else {
-            cfg.mode = .add;
+        var attempt: u8 = 0;
+        while (true) {
+            const body = try http_body.create();
+            errdefer http_body.closeHandle(body);
+            try http_body.writeAll(body, value);
+            var mask: u32 = 0;
+            var cfg = KvInsertConfig{};
+            if (expected_generation) |gen| {
+                cfg.mode = .overwrite;
+                cfg.if_generation_match = gen;
+                mask = kv_insert_opt_if_generation_match;
+            } else {
+                cfg.mode = .add;
+            }
+            var insert_handle: KvInsertHandle = 0;
+            const st1 = raw.insert(store, key.ptr, key.len, body, mask, &cfg, &insert_handle);
+            if (st1 != .ok) {
+                if (isTransientKvFailure(st1, .uninitialized) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("insert_cas", st1, .uninitialized);
+                return error.FastlyKvInsertError;
+            }
+            var kv_err: KvError = .uninitialized;
+            const st2 = raw.insert_wait(insert_handle, &kv_err);
+            if (st2 != .ok) {
+                if (isTransientKvFailure(st2, kv_err) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("insert_cas_wait", st2, kv_err);
+                return error.FastlyKvInsertError;
+            }
+            if (kv_err == .precondition_failed) return false;
+            if (kv_err != .ok) {
+                if (isTransientKvFailure(st2, kv_err) and attempt < 2) {
+                    kvBackoff(attempt);
+                    attempt += 1;
+                    continue;
+                }
+                recordError("insert_cas_wait", st2, kv_err);
+                return error.FastlyKvInsertError;
+            }
+            return true;
         }
-        var insert_handle: KvInsertHandle = 0;
-        const st1 = raw.insert(store, key.ptr, key.len, body, mask, &cfg, &insert_handle);
-        if (st1 != .ok) {
-            recordError("insert_cas", st1, .uninitialized);
-            return error.FastlyKvInsertError;
-        }
-        var kv_err: KvError = .uninitialized;
-        const st2 = raw.insert_wait(insert_handle, &kv_err);
-        if (st2 != .ok) {
-            recordError("insert_cas_wait", st2, kv_err);
-            return error.FastlyKvInsertError;
-        }
-        if (kv_err == .precondition_failed) return false;
-        if (kv_err != .ok) {
-            recordError("insert_cas_wait", st2, kv_err);
-            return error.FastlyKvInsertError;
-        }
-        return true;
     }
 
     pub fn remove(store: KvStoreHandle, key: []const u8) Error!void {
