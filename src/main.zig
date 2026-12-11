@@ -244,6 +244,34 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         }
     }
 
+    var system_prompt: ?[]const u8 = null;
+    if (parsed.object.get("system_prompt")) |sp_val| {
+        if (sp_val == .string and sp_val.string.len > 0) {
+            system_prompt = sp_val.string;
+        }
+    }
+
+    var max_tokens: u32 = 4096;
+    if (parsed.object.get("max_tokens")) |mt_val| {
+        if (mt_val == .integer and mt_val.integer > 0 and mt_val.integer <= 65536) {
+            max_tokens = @intCast(mt_val.integer);
+        }
+    }
+
+    var max_steps: usize = 8;
+    if (parsed.object.get("max_steps")) |ms_val| {
+        if (ms_val == .integer and ms_val.integer > 0 and ms_val.integer <= 64) {
+            max_steps = @intCast(ms_val.integer);
+        }
+    }
+
+    var max_duration_ms: u64 = 85_000;
+    if (parsed.object.get("max_duration_ms")) |md_val| {
+        if (md_val == .integer and md_val.integer > 0 and md_val.integer <= 115_000) {
+            max_duration_ms = @intCast(md_val.integer);
+        }
+    }
+
     var stream_mode = wantsEventStream(req);
     if (parsed.object.get("stream")) |s_val| {
         if (s_val == .bool and s_val.bool) {
@@ -255,6 +283,8 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
     if (parsed.object.get("expected_generation")) |g_val| {
         if (g_val == .integer and g_val.integer >= 0) {
             expected_generation_override = @intCast(g_val.integer);
+        } else if (g_val == .string and g_val.string.len > 0) {
+            expected_generation_override = std.fmt.parseInt(u64, g_val.string, 10) catch null;
         }
     }
 
@@ -297,6 +327,10 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         .backend_name = svc_cfg.llm_backend,
         .base_url = svc_cfg.llm_base_url,
         .model = model,
+        .system_prompt = system_prompt,
+        .max_tokens = max_tokens,
+        .max_steps = max_steps,
+        .max_duration_ms = max_duration_ms,
         .stream_body = stream_body,
     }) catch |err| {
         if (stream_body != null) {
@@ -339,7 +373,14 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
     const files_written = try vfs.flushDirtyToKv();
     defer alloc.free(files_written);
 
+    var gen_str_buf: [32]u8 = undefined;
+    const gen_str: ?[]const u8 = if (save_report.generation) |g|
+        std.fmt.bufPrint(&gen_str_buf, "{d}", .{g}) catch null
+    else
+        null;
+
     const ResponsePayload = struct {
+        status: []const u8,
         session_id: []const u8,
         model: []const u8,
         kv_enabled: bool,
@@ -351,10 +392,12 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         journal_events: usize,
         checkpoint_bytes: usize,
         journal_generation: ?u64,
+        journal_generation_str: ?[]const u8,
         http_error: ?[]const u8,
     };
 
     const payload = ResponsePayload{
+        .status = turn_out.status,
         .session_id = session_id,
         .model = model,
         .kv_enabled = store_opt != null,
@@ -366,6 +409,7 @@ fn handleRun(alloc: Allocator, req: fastly.RequestHandle, body_handle: fastly.Bo
         .journal_events = save_report.journal_events,
         .checkpoint_bytes = save_report.checkpoint_bytes,
         .journal_generation = save_report.generation,
+        .journal_generation_str = gen_str,
         .http_error = turn_out.http_error,
     };
 

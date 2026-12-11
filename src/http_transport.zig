@@ -16,6 +16,8 @@ pub const ComputeTransport = struct {
     alloc: Allocator,
     backend_name: []const u8 = "llm",
     session_id: ?[]const u8 = null,
+    stream_body: ?fastly.BodyHandle = null,
+    max_retries: u8 = 3,
     secret_store_name: ?[]const u8 = "llm_secrets",
     secret_key_name: []const u8 = "api_key",
     slots: [8]Slot = @splat(.{}),
@@ -41,17 +43,31 @@ pub const ComputeTransport = struct {
         return null;
     }
 
-    fn openFn(
-        raw: ?*anyopaque,
+    fn emitRetrySse(self: *ComputeTransport, status_code: u16, retry_after_ms: u64, attempt: u8) void {
+        const body = self.stream_body orelse return;
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        out.writer.writeAll("event: llm_retry\ndata: ") catch return;
+        std.json.Stringify.value(.{
+            .status = status_code,
+            .retry_after_ms = retry_after_ms,
+            .attempt = attempt,
+        }, .{}, &out.writer) catch return;
+        out.writer.writeAll("\n\n") catch return;
+        fastly.http_body.writeAll(body, out.writer.buffered()) catch {};
+    }
+
+    fn isRetryableStatus(status_code: u16) bool {
+        return status_code == 429 or status_code == 500 or status_code == 502 or status_code == 503 or status_code == 504;
+    }
+
+    fn sendOnce(
+        self: *ComputeTransport,
         method: []const u8,
         url: []const u8,
         headers_json: []const u8,
         body: []const u8,
-    ) anyerror!i32 {
-        const self: *ComputeTransport = @ptrCast(@alignCast(raw orelse return error.InvalidContext));
-        const slot_idx = self.allocSlot() orelse return error.TooManyOpenStreams;
-        errdefer self.slots[slot_idx].in_use = false;
-
+    ) !struct { status: u16, resp: fastly.ResponseHandle, body: fastly.BodyHandle, retry_after: i32 } {
         const req = try fastly.http_req.create();
         try fastly.http_req.setMethod(req, method);
         try fastly.http_req.setUri(req, url);
@@ -108,14 +124,50 @@ pub const ComputeTransport = struct {
             retry_after = std.fmt.parseInt(i32, std.mem.trim(u8, ra_str, " \t\r\n"), 10) catch -1;
         }
 
-        self.slots[slot_idx] = .{
-            .in_use = true,
+        return .{
             .status = status_code,
-            .resp_handle = sent.resp,
-            .body_handle = sent.body,
+            .resp = sent.resp,
+            .body = sent.body,
             .retry_after = retry_after,
         };
-        return @intCast(slot_idx);
+    }
+
+    fn openFn(
+        raw: ?*anyopaque,
+        method: []const u8,
+        url: []const u8,
+        headers_json: []const u8,
+        body: []const u8,
+    ) anyerror!i32 {
+        const self: *ComputeTransport = @ptrCast(@alignCast(raw orelse return error.InvalidContext));
+        const slot_idx = self.allocSlot() orelse return error.TooManyOpenStreams;
+        errdefer self.slots[slot_idx].in_use = false;
+
+        var attempt: u8 = 0;
+        while (true) {
+            const res = try self.sendOnce(method, url, headers_json, body);
+            if (isRetryableStatus(res.status) and attempt < self.max_retries) {
+                attempt += 1;
+                fastly.http_body.closeHandle(res.body);
+                const delay_ms: u64 = if (res.retry_after >= 0)
+                    @min(@as(u64, @intCast(res.retry_after)) * 1000, 10_000)
+                else
+                    @min(@as(u64, 250) << @intCast(attempt - 1), 4_000);
+                self.emitRetrySse(res.status, delay_ms, attempt);
+                if (delay_ms > 0) {
+                    std.Io.sleep(fx.io_mod.getIo(), .fromMilliseconds(@intCast(delay_ms)), .awake) catch {};
+                }
+                continue;
+            }
+            self.slots[slot_idx] = .{
+                .in_use = true,
+                .status = res.status,
+                .resp_handle = res.resp,
+                .body_handle = res.body,
+                .retry_after = res.retry_after,
+            };
+            return @intCast(slot_idx);
+        }
     }
 
     fn statusFn(raw: ?*anyopaque, handle: i32, status_out: *u16) i32 {

@@ -43,10 +43,15 @@ pub const RunOptions = struct {
     backend_name: []const u8,
     base_url: []const u8,
     model: []const u8,
+    system_prompt: ?[]const u8 = null,
+    max_tokens: u32 = 4096,
+    max_steps: usize = 8,
+    max_duration_ms: u64 = 85_000,
     stream_body: ?fastly.BodyHandle = null,
 };
 
 pub const TurnOutput = struct {
+    status: []const u8,
     reply: []u8,
     tool_calls: usize,
     new_turns: []fx.types.HistoryTurn,
@@ -61,6 +66,12 @@ pub const TurnOutput = struct {
         if (self.http_error) |e| alloc.free(e);
     }
 };
+
+const step_limit_sentinel = "FX_COMPUTE_STEP_LIMIT_REACHED";
+
+const default_base_system_prompt =
+    "You are fx running on Fastly Compute. Use read, write, edit, glob, and grep tools to work in the workspace.\n" ++
+    "Be concise and bullet-first. Never call glob on an empty workspace, and never re-read a file you just wrote unless asked.";
 
 pub fn emitSse(alloc: Allocator, body_opt: ?fastly.BodyHandle, event_name: []const u8, payload: anytype) void {
     const body = body_opt orelse return;
@@ -78,11 +89,27 @@ const RuntimeHost = struct {
     session: *journal_store.LoadedSession,
     model: []const u8,
     stream_body: ?fastly.BodyHandle = null,
+    started_at: std.Io.Clock.Timestamp,
+    max_duration_ms: u64,
+    yield_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    needs_continue: bool = false,
     reply_buf: std.ArrayList(u8) = .empty,
     new_turns: std.ArrayList(fx.types.HistoryTurn) = .empty,
     tool_calls: usize = 0,
     usage: fx.types.Usage = .{},
     http_error: ?[]u8 = null,
+
+    fn checkTimeBudget(self: *RuntimeHost) void {
+        const now = std.Io.Clock.Timestamp.now(fx.io_mod.getIo(), .awake);
+        const elapsed_ns = self.started_at.durationTo(now).raw.nanoseconds;
+        if (elapsed_ns >= 0) {
+            const elapsed_ms: u64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
+            if (elapsed_ms >= self.max_duration_ms) {
+                self.yield_flag.store(true, .seq_cst);
+                self.needs_continue = true;
+            }
+        }
+    }
 
     fn deinit(self: *RuntimeHost) void {
         self.reply_buf.deinit(self.alloc);
@@ -176,6 +203,8 @@ const RuntimeHost = struct {
             .name = name,
             .output = output,
         });
+
+        self.checkTimeBudget();
 
         return .{ .model_output = output };
     }
@@ -284,6 +313,11 @@ const RuntimeHost = struct {
                 try self.reply_buf.appendSlice(self.alloc, text);
                 emitSse(self.alloc, self.stream_body, "text_delta", .{ .delta = text });
             },
+            .operational => |text| {
+                if (std.mem.find(u8, text, step_limit_sentinel) != null) {
+                    self.needs_continue = true;
+                }
+            },
             else => {},
         }
     }
@@ -292,7 +326,29 @@ const RuntimeHost = struct {
 
     fn pushDiffBlock(_: *anyopaque, _: fx.runtime_tool_contracts.DiffEntryPayload) anyerror!void {}
 
-    fn pushSystemNotice(_: *anyopaque, _: []const u8) anyerror!void {}
+    fn finalizeTurn(
+        raw: *anyopaque,
+        _: u64,
+        outcome: fx.types.TurnPresentationOutcome,
+        disposition: ?fx.types.ProviderCompletionDisposition,
+    ) anyerror!void {
+        const self: *RuntimeHost = @ptrCast(@alignCast(raw));
+        if (outcome == .paused or (disposition != null and disposition.? == .step_limited)) {
+            self.needs_continue = true;
+        }
+    }
+
+    fn pushSystemNotice(raw: *anyopaque, notice: []const u8) anyerror!void {
+        const self: *RuntimeHost = @ptrCast(@alignCast(raw));
+        if (std.mem.find(u8, notice, step_limit_sentinel) != null) {
+            self.needs_continue = true;
+        }
+    }
+
+    fn markTurnYielded(raw: *anyopaque) anyerror!void {
+        const self: *RuntimeHost = @ptrCast(@alignCast(raw));
+        self.needs_continue = true;
+    }
 
     fn pushCommandOutputComplete(_: *anyopaque, _: ?fx.types.ToolLifecycleId) anyerror!void {}
 
@@ -312,14 +368,14 @@ const RuntimeHost = struct {
     }
 };
 
-fn buildConfiguredProviderJson(alloc: Allocator, base_url: []const u8, model: []const u8) ![]u8 {
+fn buildConfiguredProviderJson(alloc: Allocator, base_url: []const u8, model: []const u8, max_tokens: u32) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":");
     try std.json.Stringify.value(base_url, .{}, &out.writer);
     try out.writer.writeAll(",\"auth\":{\"type\":\"none\"},\"model_metadata\":{");
     try std.json.Stringify.value(model, .{}, &out.writer);
-    try out.writer.writeAll(":{\"context_window\":128000,\"supports_tool_use\":true}}}}");
+    try out.writer.print(":{{\"context_window\":128000,\"max_output_tokens\":{d},\"supports_tool_use\":true}}}}}}}}", .{max_tokens});
     return out.toOwnedSlice();
 }
 
@@ -334,9 +390,10 @@ pub fn runTurn(
         .alloc = alloc,
         .backend_name = options.backend_name,
         .session_id = vfs.session_id,
+        .stream_body = options.stream_body,
     };
 
-    const provider_json = try buildConfiguredProviderJson(alloc, options.base_url, options.model);
+    const provider_json = try buildConfiguredProviderJson(alloc, options.base_url, options.model, options.max_tokens);
     defer alloc.free(provider_json);
 
     var provider_ctx = try fx.host_chat_completions.Context.init(
@@ -357,6 +414,8 @@ pub fn runTurn(
         .session = session,
         .model = options.model,
         .stream_body = options.stream_body,
+        .started_at = std.Io.Clock.Timestamp.now(fx.io_mod.getIo(), .awake),
+        .max_duration_ms = options.max_duration_ms,
         .usage = session.usage,
     };
     defer host_state.deinit();
@@ -381,6 +440,8 @@ pub fn runTurn(
             .set = RuntimeHost.setRecoveryCheckpoint,
             .clear = RuntimeHost.clearRecoveryCheckpoint,
         },
+        .mark_turn_yielded = RuntimeHost.markTurnYielded,
+        .finalize_turn = RuntimeHost.finalizeTurn,
         .confirm_session_writer = RuntimeHost.confirmSessionWriter,
         .propagate_grant = RuntimeHost.propagateGrant,
         .push_event = RuntimeHost.pushEvent,
@@ -411,8 +472,14 @@ pub fn runTurn(
     const chat_url = try def.chat_url(alloc);
     defer alloc.free(chat_url);
 
+    const manifest = try vfs.formatManifest(alloc);
+    defer alloc.free(manifest);
+    const base_prompt = options.system_prompt orelse default_base_system_prompt;
+    const full_system_prompt = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ base_prompt, manifest });
+    defer alloc.free(full_system_prompt);
+
     const config = fx.runtime_config.Config{
-        .system_prompt = "You are fx running on Fastly Compute. Use read, write, edit, glob, and grep tools to work in the workspace.",
+        .system_prompt = full_system_prompt,
         .gateway_retry_count = 0,
         .gateway_chat_url = chat_url,
         .initial_dynamic_tools = &dynamic_tools,
@@ -422,8 +489,10 @@ pub fn runTurn(
             .fx_search = false,
             .vision_fallback = false,
         },
-        .agent_step_limit = 8,
+        .agent_step_limit = options.max_steps,
+        .step_limit_notice = step_limit_sentinel,
         .cancel_flag = &cancel_flag,
+        .yield_flag = &host_state.yield_flag,
         .workspace_root = "/",
         .enforce_response_language = false,
     };
@@ -465,14 +534,20 @@ pub fn runTurn(
         .libfx = true,
     };
 
-    try fx.runtime_orchestrator.processAgentPrompt(
+    fx.runtime_orchestrator.processAgentPrompt(
         &agent,
         &deps,
         null,
         lifecycle,
         config,
         job,
-    );
+    ) catch |err| {
+        if (err == error.TurnYielded) {
+            host_state.needs_continue = true;
+        } else {
+            return err;
+        }
+    };
 
     const reply = try host_state.reply_buf.toOwnedSlice(alloc);
     errdefer alloc.free(reply);
@@ -496,6 +571,7 @@ pub fn runTurn(
     host_state.http_error = null;
 
     return .{
+        .status = if (host_state.needs_continue) "continue" else "completed",
         .reply = reply,
         .tool_calls = host_state.tool_calls,
         .new_turns = new_turns,

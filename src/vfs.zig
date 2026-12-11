@@ -178,6 +178,35 @@ pub const Vfs = struct {
         return matched.toOwnedSlice(alloc);
     }
 
+    pub fn formatManifest(self: *const Vfs, alloc: Allocator) ![]u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(alloc);
+        var it = self.files.iterator();
+        while (it.next()) |kv| {
+            if (!kv.value_ptr.deleted) {
+                try paths.append(alloc, kv.key_ptr.*);
+            }
+        }
+        std.mem.sort([]const u8, paths.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        try out.writer.writeAll("Workspace files:\n");
+        if (paths.items.len == 0) {
+            try out.writer.writeAll("(empty)\n");
+        } else {
+            for (paths.items) |p| {
+                const entry = self.files.get(p).?;
+                try out.writer.print("- {s} ({d} bytes)\n", .{ p, entry.content.len });
+            }
+        }
+        return out.toOwnedSlice();
+    }
+
     pub fn grepFiles(
         self: *const Vfs,
         alloc: Allocator,

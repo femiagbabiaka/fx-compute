@@ -94,7 +94,9 @@ def main():
         print(f"POST /v1/run (Turn 1 JSON, Config Store model) -> {s1} ({t1_ms:.1f} ms): {json.dumps(r1)}", flush=True)
         assert s1 == 200, f"Turn 1 failed: {r1}"
         assert r1["model"] == "config-default-model", f"Config Store model not loaded: {r1}"
+        assert r1["status"] == "completed"
         assert "model=config-default-model" in r1["reply"], f"Model not sent to LLM: {r1}"
+        assert "manifest=True" in r1["reply"], f"Workspace manifest missing: {r1}"
         assert "auth=ok" in r1["reply"], f"Secret Store LLM key missing: {r1}"
         assert r1["tool_calls"] == 2
         assert "src/greeting.txt" in r1["files_written"]
@@ -173,6 +175,29 @@ def main():
         )
         assert s_after == 200
         assert json.loads(raw_after)["files"] == {}
+
+        s_retry, _, raw_retry, retry_ms = http_raw("POST", "http://127.0.0.1:7676/v1/run", {
+            "session_id": f"{session_id}-retry",
+            "prompt": "RETRY_TEST",
+        }, headers=sse_headers)
+        retry_events = parse_sse(raw_retry)
+        retry_names = [n for n, _ in retry_events]
+        print(f"POST /v1/run (429 retry SSE) -> {s_retry} ({retry_ms:.1f} ms) events={retry_names}", flush=True)
+        assert s_retry == 200
+        assert "llm_retry" in retry_names, f"Expected llm_retry SSE event: {retry_events}"
+        retry_done = next(d for n, d in retry_events if n == "done")
+        assert "Retry succeeded: manifest=True" in retry_done["reply"]
+
+        s_cont, _, raw_cont, cont_ms = http_raw("POST", "http://127.0.0.1:7676/v1/run", {
+            "session_id": f"{session_id}-cont",
+            "prompt": "CONTINUE_TEST",
+            "max_steps": 1,
+        }, headers=auth_headers)
+        cont_payload = json.loads(raw_cont)
+        print(f"POST /v1/run (max_steps=1 continue) -> {s_cont} ({cont_ms:.1f} ms): status={cont_payload.get('status')}", flush=True)
+        assert s_cont == 200
+        assert cont_payload["status"] == "continue", f"Expected status=continue, got {cont_payload}"
+        assert "step1.txt" in cont_payload["files_written"]
 
         print("ALL E2E CHECKS PASSED!", flush=True)
     finally:

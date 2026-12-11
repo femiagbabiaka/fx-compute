@@ -146,6 +146,42 @@ async function fetchSessionFiles(sessionId) {
   return JSON.parse(text);
 }
 
+async function runSingleTurn(body) {
+  const resp = await fetch(`${getServiceUrl()}/v1/run`, {
+    method: "POST",
+    headers: authHeaders({
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    }),
+    body: JSON.stringify(body),
+  });
+
+  const raw = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`POST /v1/run failed (${resp.status}): ${raw}`);
+  }
+
+  const ct = resp.headers.get("content-type") || "";
+  let donePayload = null;
+  let retries = 0;
+  if (ct.includes("text/event-stream")) {
+    const events = parseSseText(raw);
+    retries = events.filter((e) => e.event === "llm_retry").length;
+    const errEv = events.find((e) => e.event === "error");
+    if (errEv) {
+      throw new Error(`Stream error: ${JSON.stringify(errEv.data)}`);
+    }
+    const doneEv = events.find((e) => e.event === "done");
+    if (!doneEv) {
+      throw new Error("SSE stream ended without done event");
+    }
+    donePayload = doneEv.data;
+  } else {
+    donePayload = JSON.parse(raw);
+  }
+  return { donePayload, retries };
+}
+
 async function handleFxRun(args) {
   const prompt = args.prompt;
   if (typeof prompt !== "string" || prompt.length === 0) {
@@ -170,50 +206,72 @@ async function handleFxRun(args) {
     }
   }
 
-  const body = { session_id: sessionId, prompt };
-  if (Object.keys(files).length > 0) body.files = files;
-  if (typeof args.model === "string" && args.model.length > 0) body.model = args.model;
+  const maxContinuations =
+    typeof args.max_continuations === "number" && args.max_continuations >= 0
+      ? Math.min(Math.floor(args.max_continuations), 10)
+      : 4;
 
-  const resp = await fetch(`${getServiceUrl()}/v1/run`, {
-    method: "POST",
-    headers: authHeaders({
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-    }),
-    body: JSON.stringify(body),
-  });
-
-  const raw = await resp.text();
-  if (!resp.ok) {
-    throw new Error(`POST /v1/run failed (${resp.status}): ${raw}`);
+  const baseOpts = {};
+  if (typeof args.model === "string" && args.model.length > 0) baseOpts.model = args.model;
+  if (typeof args.system_prompt === "string" && args.system_prompt.length > 0) {
+    baseOpts.system_prompt = args.system_prompt;
+  }
+  if (typeof args.max_tokens === "number" && args.max_tokens > 0) {
+    baseOpts.max_tokens = Math.floor(args.max_tokens);
+  }
+  if (typeof args.max_steps === "number" && args.max_steps > 0) {
+    baseOpts.max_steps = Math.floor(args.max_steps);
+  }
+  if (typeof args.max_duration_ms === "number" && args.max_duration_ms > 0) {
+    baseOpts.max_duration_ms = Math.floor(args.max_duration_ms);
   }
 
-  const ct = resp.headers.get("content-type") || "";
-  let donePayload = null;
-  if (ct.includes("text/event-stream")) {
-    const events = parseSseText(raw);
-    const errEv = events.find((e) => e.event === "error");
-    if (errEv) {
-      throw new Error(`Stream error: ${JSON.stringify(errEv.data)}`);
+  let body = { session_id: sessionId, prompt, ...baseOpts };
+  if (Object.keys(files).length > 0) body.files = files;
+
+  let totalToolCalls = 0;
+  let totalRetries = 0;
+  let continuations = 0;
+  const writtenSet = new Set();
+  const replyParts = [];
+  let lastPayload = null;
+
+  while (true) {
+    const { donePayload, retries } = await runSingleTurn(body);
+    lastPayload = donePayload;
+    totalToolCalls += donePayload.tool_calls || 0;
+    totalRetries += retries;
+    for (const f of donePayload.files_written || []) writtenSet.add(f);
+    if (donePayload.reply) replyParts.push(donePayload.reply);
+
+    if (donePayload.status !== "continue" || continuations >= maxContinuations) {
+      break;
     }
-    const doneEv = events.find((e) => e.event === "done");
-    if (!doneEv) {
-      throw new Error("SSE stream ended without done event");
+    continuations += 1;
+    body = {
+      session_id: sessionId,
+      prompt: "Continue from where you left off.",
+      ...baseOpts,
+    };
+    if (donePayload.journal_generation_str) {
+      body.expected_generation = donePayload.journal_generation_str;
+    } else if (donePayload.journal_generation !== null && donePayload.journal_generation !== undefined) {
+      body.expected_generation = String(donePayload.journal_generation);
     }
-    donePayload = doneEv.data;
-  } else {
-    donePayload = JSON.parse(raw);
   }
 
   return {
-    session_id: donePayload.session_id,
-    model: donePayload.model,
-    reply: donePayload.reply,
-    files_written: donePayload.files_written || [],
-    tool_calls: donePayload.tool_calls || 0,
-    history_turns: donePayload.history_turns || 0,
-    journal_generation: donePayload.journal_generation ?? null,
-    http_error: donePayload.http_error ?? null,
+    status: lastPayload.status || "completed",
+    session_id: lastPayload.session_id,
+    model: lastPayload.model,
+    reply: replyParts.join("\n"),
+    files_written: Array.from(writtenSet),
+    tool_calls: totalToolCalls,
+    continuations,
+    retries: totalRetries,
+    history_turns: lastPayload.history_turns || 0,
+    journal_generation: lastPayload.journal_generation ?? null,
+    http_error: lastPayload.http_error ?? null,
   };
 }
 
@@ -305,6 +363,11 @@ const TOOLS = [
         files: { type: "object", additionalProperties: { type: "string" } },
         session_id: { type: "string" },
         model: { type: "string" },
+        system_prompt: { type: "string" },
+        max_tokens: { type: "integer" },
+        max_steps: { type: "integer" },
+        max_duration_ms: { type: "integer" },
+        max_continuations: { type: "integer" },
         cwd: { type: "string" },
       },
       required: ["prompt"],

@@ -74,6 +74,9 @@ def sse_text(model, msg_id, text):
     return b"".join(chunks)
 
 
+RETRY_SEEN = set()
+
+
 class MockLlmHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -86,6 +89,11 @@ class MockLlmHandler(http.server.BaseHTTPRequestHandler):
         messages = payload.get("messages", [])
         tools = payload.get("tools", [])
         auth = self.headers.get("Authorization", "")
+        session_hdr = self.headers.get("x-opencode-session", "")
+
+        sys_msgs = [m for m in messages if m.get("role") == "system"]
+        sys_text = "\n".join(str(m.get("content", "")) for m in sys_msgs)
+        has_manifest = "Workspace files:" in sys_text
 
         user_msgs = [m for m in messages if m.get("role") == "user"]
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
@@ -101,7 +109,30 @@ class MockLlmHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f"missing expected tools: {tool_names}".encode("utf-8"))
             return
 
-        if "TURN1" in last_user:
+        if "RETRY_TEST" in last_user and session_hdr not in RETRY_SEEN:
+            RETRY_SEEN.add(session_hdr)
+            self.send_response(429)
+            self.send_header("Retry-After", "0")
+            self.send_header("Content-Type", "application/json")
+            msg = b'{"error":"rate_limited"}'
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+
+        if "RETRY_TEST" in last_user:
+            resp = sse_text(model, "chatcmpl-retry-ok", f"Retry succeeded: manifest={has_manifest}")
+        elif "CONTINUE_TEST" in last_user:
+            if len(tool_msgs) == 0:
+                resp = sse_tool_call(model, "call_cont_write", "write", {
+                    "path": "step1.txt",
+                    "content": "step1-done\n",
+                })
+            else:
+                resp = sse_text(model, "chatcmpl-cont-1", "Step 1 done")
+        elif "Continue from where you left off." in last_user:
+            resp = sse_text(model, "chatcmpl-cont-2", f"Continued and finished! manifest={has_manifest}")
+        elif "TURN1" in last_user:
             if len(tool_msgs) == 0:
                 resp = sse_tool_call(model, "call_t1_write", "write", {
                     "path": "src/greeting.txt",
@@ -117,7 +148,7 @@ class MockLlmHandler(http.server.BaseHTTPRequestHandler):
                 resp = sse_text(
                     model,
                     "chatcmpl-t1-final",
-                    f"Turn 1 complete: model={model} auth={'ok' if 'Bearer sk-local-mock-key' in auth else 'missing'}",
+                    f"Turn 1 complete: model={model} auth={'ok' if 'Bearer sk-local-mock-key' in auth else 'missing'} manifest={has_manifest}",
                 )
         elif "TURN2" in last_user:
             prior_turn_present = len(user_msgs) >= 2 and any("TURN1" in str(m.get("content", "")) for m in user_msgs[:-1])

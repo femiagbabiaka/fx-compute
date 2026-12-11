@@ -131,6 +131,23 @@ async function main() {
     assert(delData.deleted >= 3);
     console.log("MCP fx_delete OK: deleted=", delData.deleted);
 
+    const contRes = await mcp.call("tools/call", {
+      name: "fx_run",
+      arguments: {
+        prompt: "CONTINUE_TEST",
+        max_steps: 1,
+        max_continuations: 3,
+        cwd: tmpDir,
+      },
+    });
+    assert(!contRes.isError, `fx_run continuation failed: ${JSON.stringify(contRes)}`);
+    const contData = JSON.parse(contRes.content[0].text);
+    assert.equal(contData.status, "completed");
+    assert.equal(contData.continuations, 1);
+    assert(contData.files_written.includes("step1.txt"));
+    assert(contData.reply.includes("Continued and finished!"));
+    console.log("MCP auto-continuation OK: continuations=", contData.continuations);
+
     console.log("ALL MCP STDIO TESTS PASSED!");
   } finally {
     if (mcp) mcp.close();
