@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+bin/
+pkg/
+*.wasm
+.env*
+*token*
+__pycache__/

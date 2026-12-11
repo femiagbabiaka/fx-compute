@@ -1,0 +1,33 @@
+manifest_version = 3
+name = "fx-compute"
+description = "vercel-labs/fx running directly on Fastly Compute wasm32-wasi"
+authors = ["fx-compute"]
+language = "other"
+
+[scripts]
+build = "mkdir -p bin && zig build -Doptimize=ReleaseSmall && cp zig-out/bin/fx-compute.wasm bin/main.wasm"
+
+[local_server]
+  [local_server.backends]
+    [local_server.backends.llm]
+      url = "http://127.0.0.1:18080"
+
+  [local_server.config_stores]
+    [local_server.config_stores.fx_config]
+      format = "inline-toml"
+      [local_server.config_stores.fx_config.contents]
+        llm_backend = "llm"
+        llm_base_url = "http://127.0.0.1:18080/v1/"
+        llm_model = "config-default-model"
+
+  [local_server.kv_stores]
+    fx_store = []
+
+  [local_server.secret_stores]
+    [[local_server.secret_stores.llm_secrets]]
+      key = "api_key"
+      data = "sk-local-mock-key"
+
+    [[local_server.secret_stores.fx_secrets]]
+      key = "caller_token"
+      data = "local-caller-secret"
